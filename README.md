@@ -138,6 +138,46 @@ the full year, with ~1–2 GB of scratch disk. Per frame: ~11 s reading the
 HDF5 index (sequential small requests), ~10–20 s fetching C01–C03, ~20 s
 render, ~8 s encode, with fetch and render overlapping across workers.
 
+## Planned test: Raspberry Pi 5
+
+Goal: decide whether a Pi 5 can run the full 2 km year unattended (~10 W for
+about a month instead of tying up a laptop). Not yet run.
+
+**Hardware:** Pi 5 with 8 GB (4 GB allows only `--workers 1`), active cooler
+(it will run at full load for weeks), USB 3 or NVMe SSD for the output (25–120
+GB of segments depending on CRF; daily ~1 GB frame churn is too much for an SD
+card), wired Ethernet if possible. 64-bit Raspberry Pi OS.
+
+**Setup:** install Miniforge (aarch64), then `conda env create -f
+environment.yml`. Untested on aarch64; every package should exist on
+conda-forge for linux-aarch64. Check that ffmpeg has x265:
+`ffmpeg -hide_banner -encoders | grep libx265`.
+
+**Test:** the same 18 frames used as the laptop baseline:
+
+```sh
+python make_year.py --source mcmip --size 5424 --segments --workers 2 \
+    --start "2025-09-22 13:00" --end "2025-09-22 15:50" --out /mnt/ssd/seg3h
+```
+
+Record: total wall time, the per-frame `Fetched ... metadata blocks in Xs,
+... chunk ranges in Ys` lines, per-frame seconds in `manifest.csv`, the
+`segment ... encoded in Ns` line, and peak memory (`free -h` or `htop` during
+the run). Optionally repeat with `--workers 1` and `--workers 3`.
+
+**Laptop baseline** (2016 dual-core i5, 16 GB, Wi-Fi): 725 s total (~40
+s/frame); index ~11 s, band fetch 10–22 s, render ~20 s per frame; segment
+encode 144 s for 18 frames (~8 s/frame); output `goes18_20250922.mp4`,
+42,344,791 bytes at CRF 18.
+
+**Expectations:** render similar to the laptop (~20–30 s). Encoding is the
+main risk: x265 is less optimised on ARM and the Pi 5 has no hardware HEVC
+encoder, so expect ~15–25 s/frame. Full year roughly 25–40 days.
+
+**Decision:** full year time ≈ 52,600 × (wall time / 18). If encoding
+dominates, try `--preset medium` and compare the segment's size and look
+against the laptop's.
+
 ## Files
 
 | File | Purpose |
