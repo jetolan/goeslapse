@@ -76,6 +76,23 @@ python make_year.py --out s3://<bucket>/goeslapse/frames --size 10848 \
 Each run appends to `manifest.csv` in the output. Missing or corrupt scans are
 logged there and retried on the next run.
 
+**2 km fast path (5424² movie, no frames kept).** For a 5424² movie, `--source
+mcmip` reads NOAA's L2 multi-band product `ABI-L2-MCMIPF`, which already has
+every band on the 2 km grid in one ~300 MB file. Only C01–C03 are fetched
+(byte ranges of their HDF5 chunks, ~30–60 MB per frame) into memory, so
+nothing raw touches the disk. It renders in ~20 s and ~1.7 GB per frame
+instead of ~8 min and ~11 GB, and matches the 0.5 km render averaged down to
+5424² (mean difference <1/255; only fine texture differs).
+`--segments` renders one UTC day at a time, encodes it to
+`<out>/goes18_YYYYmmdd.mp4`, deletes the frames, and skips finished days on
+restart; join the days at the end:
+
+```sh
+python make_year.py --source mcmip --size 5424 --segments --workers 2 \
+    --out ~/data/goes/year2km            # add --crf to trade size for detail
+python movie.py --concat ~/data/goes/year2km goes18_year_5424.mp4
+```
+
 **3. Encode the movie** (gaps are filled by repeating the previous frame):
 
 ```sh
@@ -101,6 +118,8 @@ plays almost everywhere. Larger files need a software player such as mpv or VLC
 | Frames, 10848² JPEG q95 (1 km/px) | ~1–1.3 TB |
 | Frames, 21696² (native 0.5 km/px) | ~4–5 TB |
 | Final videos | 5–40 GB |
+| 2 km path: MCMIP C01–C03 download (in memory, not stored) | ~2–3 TB (~30–60 MB/frame) |
+| 2 km path: 5424² x265 10-bit, CRF 18 / 22 / 26 | ~2.3 / 1.4 / 0.9 MB per frame (measured on a morning crescent; fully lit frames are larger) |
 
 **Recommended: run on AWS EC2 in `us-east-1`**, next to the NOAA buckets.
 Reading the public data there is free and fast (GB/s). Use a large instance (e.g.
@@ -113,6 +132,12 @@ realistically weeks) and write frames to an external drive of at least 2 TB.
 Rendering at 0.5 km on a laptop takes minutes per frame, so the full year is
 only practical in the cloud. Locally, use a lower `--size` or a shorter period.
 
+**2 km path locally:** on a 2016 dual-core i5 laptop over Wi-Fi it ran at ~40 s
+per frame with `--workers 2`, including fetch and encoding, so ~24 days for
+the full year, with ~1–2 GB of scratch disk. Per frame: ~11 s reading the
+HDF5 index (sequential small requests), ~10–20 s fetching C01–C03, ~20 s
+render, ~8 s encode, with fetch and render overlapping across workers.
+
 ## Files
 
 | File | Purpose |
@@ -122,6 +147,6 @@ only practical in the cloud. Locally, use a lower `--size` or a shorter period.
 | `satpy_config/` | Local satpy composite + enhancement (night IR blend) |
 | `rgb_frame.py` | Original pipeline: `nctogtiff.py` → resample → `weight.py` → stack → `adjust_image.py` |
 | `compare_frames.py` | Side-by-side method comparison |
-| `make_year.py` | Resumable batch renderer (local dir or S3) |
-| `movie.py` | ffmpeg encoder |
+| `make_year.py` | Resumable batch renderer (local dir or S3); `--segments` encodes per-day movies |
+| `movie.py` | ffmpeg encoder; `--concat` joins segments without re-encoding |
 | `goes17_lut.json`, `GOES17_color_template.png` | Color LUT and the reference image it was fitted to (legacy method) |
