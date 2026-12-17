@@ -169,9 +169,19 @@ def mcmip_subset(bucket, key, bands, gap=32 << 10, threads=32):
     import concurrent.futures as cf
     import time
     import h5py
+    import xarray as xr
 
     t0 = time.time()
     src = _S3BlockFile(bucket, key)
+    # Open the file the way satpy's abi_l2_nc reader does, so every metadata
+    # block it reads lands in the cache. h5netcdf calls H5Oget_info on each
+    # dimension scale (x, y, ...), which walks structures that reading their
+    # attributes and values does not; when one of those blocks fell outside
+    # what the loop below touched, satpy failed with "incorrect metadata
+    # checksum" on the zero-filled gap (e.g. G18 2025-09-22 13:50).
+    xr.open_dataset(src, engine='h5netcdf', decode_cf=True,
+                    mask_and_scale=False).close()
+    src.seek(0)
     ranges = []
     with h5py.File(src, 'r') as h:
         # touch what netCDF readers open: global/variable attributes and all
