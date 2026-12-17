@@ -178,16 +178,38 @@ def render_one(date, sat, method, resolution, size, out, work_root, source='l1b'
     return f'{date:%Y-%m-%d %H:%M}', status, name, round(time.time() - t0, 1)
 
 
-def render_dates(ex, dates, args, out, work_root, log):
-    """Render `dates` into `out` in parallel; returns the manifest rows."""
-    futs = [ex.submit(render_one, d, args.sat, args.method, args.resolution,
-                      args.size, out, work_root, args.source) for d in dates]
+def frames_per_worker(args):
+    """Frames a worker process renders before it is replaced.
+
+    l1b at 0.5 km: one, so memory is fully returned. mcmip (~2 GB): reuse
+    workers to skip re-importing satpy every frame, but replace them every 50
+    frames in case memory creeps over a long run.
+    """
+    return 1 if args.source == 'l1b' else 50
+
+
+def render_dates(dates, args, out, work_root, log):
+    """Render `dates` into `out` in parallel; returns the manifest rows.
+
+    Workers are recycled by running each batch of workers x frames_per_worker
+    frames in a fresh pool. ProcessPoolExecutor(max_tasks_per_child=...) is not
+    used: on Python 3.11 it hangs for good once its workers retire (seen here
+    on the Pi after exactly 2 x 50 frames).
+    """
+    dates = list(dates)
+    batch = args.workers * frames_per_worker(args)
     rows = []
-    for i, f in enumerate(cf.as_completed(futs), 1):
-        row = f.result()
-        log(row)
-        rows.append(row)
-        print(f'[{i}/{len(dates)}] {row[0]} {row[1]} {row[3]}s', flush=True)
+    for b in range(0, len(dates), batch):
+        with cf.ProcessPoolExecutor(max_workers=args.workers) as ex:
+            futs = [ex.submit(render_one, d, args.sat, args.method, args.resolution,
+                              args.size, out, work_root, args.source)
+                    for d in dates[b:b + batch]]
+            for f in cf.as_completed(futs):
+                row = f.result()
+                log(row)
+                rows.append(row)
+                print(f'[{len(rows)}/{len(dates)}] {row[0]} {row[1]} {row[3]}s',
+                      flush=True)
     return rows
 
 
@@ -214,7 +236,7 @@ def encode_day(day, grid, frame_dir, args, seg_dir):
           flush=True)
 
 
-def run_segments(ex, dates, args, work_root, log, redo=frozenset()):
+def run_segments(dates, args, work_root, log, redo=frozenset()):
     have = existing_files(args.out)
     local_out = not args.out.startswith('s3://')
     days = [(day, pd.DatetimeIndex(g)) for day, g in
@@ -254,11 +276,11 @@ def run_segments(ex, dates, args, work_root, log, redo=frozenset()):
             need = [d for d in grid if frame_name(args.sat, d) not in done]
             if need:
                 check_connection(args.sat)
-            rows = render_dates(ex, need, args, frame_dir, work_root, log)
+            rows = render_dates(need, args, frame_dir, work_root, log)
             retry = [pd.to_datetime(r[0]) for r in rows if r[1].startswith('error')]
             if retry:   # transient failures: one more try before the day is sealed
                 print(f'{day:%Y-%m-%d}: retrying {len(retry)} failed frames')
-                rows += render_dates(ex, retry, args, frame_dir, work_root, log)
+                rows += render_dates(retry, args, frame_dir, work_root, log)
             status = {r[0]: r[1] for r in rows}   # the retry's result wins
             failed = sorted(t for t, s in status.items() if s.startswith('error'))
             if len(failed) > args.max_errors:
@@ -327,13 +349,7 @@ def main():
                             else work_root, 'manifest.csv')
     new = not os.path.exists(manifest)
     redo = failed_days(manifest) if args.segments and args.redo_errors else set()
-    # l1b at 0.5 km: a fresh process per frame so memory is fully returned.
-    # mcmip (~2 GB): reuse workers to skip re-importing satpy every frame,
-    # recycling every 50 frames in case memory creeps over a long run.
-    per_child = 1 if args.source == 'l1b' else 50
-    with open(manifest, 'a', newline='') as fh, \
-            cf.ProcessPoolExecutor(max_workers=args.workers,
-                                   max_tasks_per_child=per_child) as ex:
+    with open(manifest, 'a', newline='') as fh:
         w = csv.writer(fh)
         if new:
             w.writerow(['time', 'status', 'file', 'seconds'])
@@ -344,7 +360,7 @@ def main():
 
         if args.segments:
             try:
-                run_segments(ex, dates, args, work_root, log, redo)
+                run_segments(dates, args, work_root, log, redo)
             except TooManyErrors as e:
                 print(f'Stopping: {e}', flush=True)
                 fh.flush()
@@ -354,7 +370,7 @@ def main():
             todo = [d for d in dates if frame_name(args.sat, d) not in have]
             print(f'{len(dates)} frames in period, {len(dates) - len(todo)} done, '
                   f'{len(todo)} to render')
-            render_dates(ex, todo, args, args.out, work_root, log)
+            render_dates(todo, args, args.out, work_root, log)
     if args.out.startswith('s3://'):
         _fs(args.out).put(manifest, f"{args.out.rstrip('/')}/manifest.csv")
 
