@@ -62,6 +62,14 @@ Methods:
   `satpy_config/`; satpy's stock `true_color_with_night_ir` currently fails
   because its Black Marble background download no longer matches its checksum).
 
+All satpy true-color methods except `satpy_night_ir` fade to black between 89°
+and 95° sun zenith (`satpy_frame.NIGHT_FADE`). In eclipse season (weeks either
+side of each equinox), around local midnight, sunlight leaks into the ABI
+optics. The night side then reads 5–10% reflectance, up to ~50%, as a glow
+broken into blocks along the scan swaths. On 2025-09-23 it ran from about 08:20
+to 09:40 UTC. Real light at those angles is negligible, so the fade removes
+only the stray light. `legacy` and `timelapse.py` don't apply the fade.
+
 **2. Render frames** (resumable, so re-running skips frames that already exist):
 
 ```sh

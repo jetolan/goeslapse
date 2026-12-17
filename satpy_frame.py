@@ -30,6 +30,15 @@ COMPOSITES = {
     'true_color_soft_wide': (1, 2, 3),
 }
 
+# Composites whose night side should be black. Around local midnight in
+# eclipse season (weeks either side of each equinox) sunlight leaks into the
+# ABI optics and the visible bands read 5-10% (up to ~50%) reflectance on the
+# unlit disk, as a glow cut into blocks along the scan swaths. Nothing real is
+# visible there, so these fade to black between NIGHT_FADE[0] and [1] degrees
+# solar zenith (true night). The IR composite keeps its night side.
+NIGHT_FADE = (89.0, 95.0)
+FADE_COMPOSITES = {'true_color', 'true_color_soft', 'true_color_soft_wide'}
+
 
 SOURCES = ('l1b', 'mcmip')
 READERS = {'l1b': 'abi_l1b', 'mcmip': 'abi_l2_nc'}
@@ -68,6 +77,37 @@ def release():
         fs.rm(MEM_DIR, recursive=True)
 
 
+def fade_night(data, lims=NIGHT_FADE, max_px=5424):
+    """Scale an RGB composite to 0 from sun zenith lims[0] to lims[1] degrees.
+
+    Sun zenith is computed at the scan's midpoint on a grid of at most
+    `max_px` and repeated up to the data's size, so a 21696 px frame doesn't
+    need full-resolution angle arrays.
+    """
+    import dask.array as da
+    import numpy as np
+    from pyorbital.astronomy import sun_zenith_angle
+
+    area = data.attrs['area']
+    f = max(1, area.width // max_px)
+    coarse = area.aggregate(x=f, y=f) if f > 1 else area
+    lons, lats = coarse.get_lonlats()
+    t = data.attrs['start_time'] + (data.attrs['end_time'] - data.attrs['start_time']) / 2
+    with np.errstate(invalid='ignore'):
+        sunz = sun_zenith_angle(t, lons, lats)       # NaN off the disk
+        w = np.clip((lims[1] - sunz) / (lims[1] - lims[0]), 0, 1)
+    w = np.nan_to_num(w, nan=0.0).astype(data.dtype)
+    w = da.from_array(w, chunks=-1)
+    if f > 1:
+        w = w.repeat(f, axis=0).repeat(f, axis=1)
+    w = w.rechunk(data.data.chunks[-2:])
+    out = data.copy()
+    rgb = [i for i, b in enumerate(data['bands'].values) if b in ('R', 'G', 'B')]
+    out.data = da.stack([data.data[i] * w if i in rgb else data.data[i]
+                         for i in range(data.shape[0])])
+    return out
+
+
 def render(files, out_file, composite='true_color', resolution='finest',
            size=None, source='l1b'):
     """Render `composite` from local ABI files and write `out_file`.
@@ -88,7 +128,10 @@ def render(files, out_file, composite='true_color', resolution='finest',
             raise ValueError(f'size {size} must divide grid width {area.width}')
         factor = area.width // size
         lcl = lcl.aggregate(x=factor, y=factor)
-    img = get_enhanced_image(lcl[composite])
+    data = lcl[composite]
+    if composite in FADE_COMPOSITES:
+        data = fade_night(data)
+    img = get_enhanced_image(data)
     os.makedirs(os.path.dirname(out_file) or '.', exist_ok=True)
     save_kwargs = {'quality': 95} if out_file.endswith('.jpg') else {}
     img.save(out_file, fill_value=0, **save_kwargs)
