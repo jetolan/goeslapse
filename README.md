@@ -84,20 +84,37 @@ nothing raw touches the disk. It renders in ~20 s and ~1.7 GB per frame
 instead of ~8 min and ~11 GB, and matches the 0.5 km render averaged down to
 5424² (mean difference <1/255; only fine texture differs).
 `--segments` renders one UTC day at a time, encodes it to
-`<out>/goes18_YYYYmmdd.mp4`, deletes the frames, and skips finished days on
-restart; join the days at the end:
+`<out>/master/goes18_YYYYmmdd.mp4` and `<out>/playback/goes18_YYYYmmdd.mp4`,
+deletes the frames, and skips finished days on restart; join the days at the
+end:
 
 ```sh
 python make_year.py --source mcmip --size 5424 --segments --workers 2 \
-    --out ~/data/goes/year2km            # add --crf to trade size for detail
-python movie.py --concat ~/data/goes/year2km goes18_year_5424.mp4
+    --out ~/data/goes/year2km
+python movie.py --concat ~/data/goes/year2km/playback goes18_year.mp4
+python movie.py --concat ~/data/goes/year2km/master goes18_year_master.mp4
 ```
+
+Each day is encoded twice, one after the other, before its frames are deleted:
+
+| Folder | Size | Encode | Year on disk |
+|---|---|---|---|
+| `master/` | `--size` (5424²) | HEVC 10-bit, CRF 18, uncapped | ~125 GB |
+| `playback/` | 2160² | HEVC 8-bit, CRF 22, peak capped at 40 Mbit/s | ~8 GB |
+
+`--movies playback` (or `master`) writes only one. A day counts as done once
+every requested folder has its segment. The settings live in `movie.PROFILES`;
+all segments in a folder must share them, or `--concat` can't join them.
 
 **3. Encode the movie** (gaps are filled by repeating the previous frame):
 
 ```sh
-python movie.py ~/data/goes/frames goes18_2025.mp4 --size 4320 --fps 30
+python movie.py ~/data/goes/frames goes18_2025.mp4 --fps 30
 ```
+
+This writes the 2160² playback copy; add `--profile master` for the
+full-size 10-bit master. `--size`, `--crf`, `--maxrate` and `--pix-fmt`
+override either profile.
 
 At 30 fps the full year is ~29 minutes. Keep the frames as the master copy to
 re-encode at other sizes, frame rates or crops.
@@ -105,9 +122,14 @@ re-encode at other sizes, frame rates or crops.
 Resolution and playback: libx265, libx264 and libaom will all encode a 10848²
 (1 km) frame, but that exceeds every standard codec level. Hardware decoders
 (QuickTime/VideoToolbox, GPUs, TVs) stop at about 8K, and YouTube at 7680×4320.
-The largest square frame within HEVC's top level is ~5900 px, so 4320² or 5424²
-plays almost everywhere. Larger files need a software player such as mpv or VLC
-(AV1 via dav1d decodes fastest). SVT-AV1 rejects 10848² frames.
+The largest square frame within HEVC's top level is ~5900 px, but 5424² still
+needs a recent machine: on a 2016 dual-core i5 MacBook (no hardware 10-bit
+HEVC, decoder max 4096×2304) a 5424² 10-bit CRF 18 day (~580 Mbit/s) decoded at
+only 2.6 fps. A Raspberry Pi 5's HEVC decoder stops at 4096×2160. The 2160²
+8-bit default fits both (the same day: 22 MB, ~37 Mbit/s, decodes at ~30 fps on
+that laptop; H.264 at 2160² decodes faster there, but the Pi 5 has no hardware
+H.264). Larger files need a software player such as mpv or VLC (AV1 via dav1d
+decodes fastest). SVT-AV1 rejects 10848² frames.
 
 ## Storage and compute
 
@@ -145,9 +167,9 @@ about a month instead of tying up a laptop). First run 2026-12-16; see
 **Pi 5 result** below.
 
 **Hardware:** Pi 5 with 8 GB (4 GB allows only `--workers 1`), active cooler
-(it will run at full load for weeks), USB 3 or NVMe SSD for the output (25–120
-GB of segments depending on CRF; daily ~1 GB frame churn is too much for an SD
-card), wired Ethernet if possible. 64-bit Raspberry Pi OS.
+(it will run at full load for weeks), USB 3 or NVMe SSD for the output (~135 GB
+for the default master + playback segments, ~8 GB for `--movies playback`
+alone; daily ~1 GB frame churn is too much for an SD card), wired Ethernet if possible. 64-bit Raspberry Pi OS.
 
 **Setup:** install Miniforge (aarch64), then `conda env create -f
 environment.yml`. Untested on aarch64; every package should exist on

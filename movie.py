@@ -8,9 +8,16 @@ With --concat, the input is instead a directory of segment movies (e.g. the
 per-day segments written by make_year.py --segments), joined in name order
 without re-encoding.
 
+Two encode profiles (PROFILES; --profile picks one, other flags override it):
+  playback  2160x2160 8-bit HEVC, CRF 22, peak bitrate capped at 40 Mbit/s
+            (level 5.1): within the hardware decoders of a Raspberry Pi 5
+            (4096x2160 max) and older Macs (no 10-bit HEVC). The default.
+  master    frames at their own size, 10-bit, CRF 18, uncapped: the archive.
+
 Examples
-  python movie.py ~/data/goes/frames goes18_year.mp4 --size 4320 --fps 30
-  python movie.py --concat ~/data/goes/year2km goes18_year_5424.mp4
+  python movie.py ~/data/goes/frames goes18_year.mp4
+  python movie.py ~/data/goes/frames goes18_year_master.mp4 --profile master
+  python movie.py --concat ~/data/goes/year2km/playback goes18_year.mp4
 """
 import argparse
 import glob
@@ -21,6 +28,12 @@ import tempfile
 import pandas as pd
 
 FRAME_GLOB = '*_????????T????.jpg'
+
+# size None = keep the frames' own size; maxrate in Mbit/s, 0 = uncapped
+PROFILES = {
+    'master': dict(size=None, crf=18, maxrate=0, pix_fmt='yuv420p10le'),
+    'playback': dict(size=2160, crf=22, maxrate=40, pix_fmt='yuv420p'),
+}
 
 
 def frame_time(path):
@@ -52,21 +65,29 @@ def frame_list(frame_dir, freq='10min', grid=None):
     return out
 
 
-def encode(frames, movie_name, size=4320, fps=30, crf=18, codec='libx265',
-           preset='slow'):
+def encode(frames, movie_name, size=2160, fps=30, crf=22, codec='libx265',
+           preset='slow', maxrate=40, pix_fmt='yuv420p'):
     """Encode a list of frame paths (repeats allowed) into `movie_name`.
 
+    size: output square size in px; None keeps the frames' size.
+    maxrate: peak bitrate cap in Mbit/s (VBV, 2 s buffer); 0/None = uncapped.
     Segments that will be joined with concat() must use identical settings.
     """
+    scale = f'scale={size}:{size}:flags=lanczos:' if size else 'scale='
     with tempfile.TemporaryDirectory() as tmp:
         # numbered symlinks -> ffmpeg image2 demuxer, streamed one at a time
         for i, f in enumerate(frames):
             os.symlink(os.path.abspath(f), os.path.join(tmp, f'{i:06d}.jpg'))
         cmd = ['ffmpeg', '-y', '-loglevel', 'error', '-framerate', str(fps),
                '-i', os.path.join(tmp, '%06d.jpg'),
-               '-vf', f'scale={size}:{size}:flags=lanczos',
+               # JPEGs are full range; convert to the limited (tv) range that
+               # players and hardware decoders assume, or blacks/whites shift
+               '-vf', f'{scale}out_range=tv',
+               '-color_range', 'tv',
                '-c:v', codec, '-crf', str(crf), '-preset', preset,
-               '-pix_fmt', 'yuv420p10le']
+               '-pix_fmt', pix_fmt]
+        if maxrate:
+            cmd += ['-maxrate', f'{maxrate}M', '-bufsize', f'{2 * maxrate}M']
         if codec == 'libx265':
             cmd += ['-tag:v', 'hvc1', '-x265-params', 'log-level=error']
         cmd += [movie_name]
@@ -94,12 +115,15 @@ def concat(segments, movie_name, codec='libx265'):
     return movie_name
 
 
-def main(frame_dir, movie_name, size=4320, fps=30, crf=18, freq='10min',
-         codec='libx265'):
+def main(frame_dir, movie_name, fps=30, freq='10min', codec='libx265',
+         profile='playback', **overrides):
+    """Encode frame_dir with `profile`; non-None `overrides` replace its settings."""
     frames = frame_list(frame_dir, freq)
     if not frames:
         raise FileNotFoundError(f'no frames in {frame_dir}')
-    return encode(frames, movie_name, size, fps, crf, codec)
+    p = dict(PROFILES[profile])
+    p.update({k: v for k, v in overrides.items() if v is not None})
+    return encode(frames, movie_name, fps=fps, codec=codec, **p)
 
 
 if __name__ == '__main__':
@@ -109,9 +133,14 @@ if __name__ == '__main__':
     ap.add_argument('movie_name')
     ap.add_argument('--concat', action='store_true',
                     help='join the *.mp4 segments in frame_dir (no re-encode)')
-    ap.add_argument('--size', type=int, default=4320)
+    ap.add_argument('--profile', default='playback', choices=PROFILES)
+    ap.add_argument('--size', type=int, help='override the profile')
+    ap.add_argument('--crf', type=int, help='override the profile')
+    ap.add_argument('--maxrate', type=float,
+                    help='override the profile: peak Mbit/s, 0 = uncapped')
+    ap.add_argument('--pix-fmt', help='override the profile: yuv420p (8-bit) '
+                                      'or yuv420p10le (10-bit)')
     ap.add_argument('--fps', type=int, default=30)
-    ap.add_argument('--crf', type=int, default=18)
     ap.add_argument('--freq', default='10min')
     ap.add_argument('--codec', default='libx265')
     a = ap.parse_args()
@@ -122,4 +151,5 @@ if __name__ == '__main__':
         print(f'joining {len(segs)} segments')
         concat(segs, a.movie_name, a.codec)
     else:
-        main(a.frame_dir, a.movie_name, a.size, a.fps, a.crf, a.freq, a.codec)
+        main(a.frame_dir, a.movie_name, a.fps, a.freq, a.codec, a.profile,
+             size=a.size, crf=a.crf, maxrate=a.maxrate, pix_fmt=a.pix_fmt)

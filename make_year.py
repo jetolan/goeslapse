@@ -5,10 +5,15 @@ stopped and restarted (e.g. on a spot instance). Results are appended to
 <out>/manifest.csv (time, status, file, seconds).
 
 --segments keeps no frames: each UTC day is rendered into a scratch folder,
-encoded into one movie segment (<out>/<sat>_YYYYmmdd.mp4), and the frames are
-deleted. Finished days are skipped on restart (a segment that ffprobe can't read, or
-with the wrong frame count, is redone). Join the segments afterwards
-with `python movie.py --concat <out> movie.mp4`. Scratch use is ~1 day of
+encoded into one movie segment per --movies profile (see movie.PROFILES), and
+the frames are deleted. By default that is two segments per day, encoded one
+after the other:
+  <out>/master/<sat>_YYYYmmdd.mp4    frames' own size (--size), 10-bit, CRF 18
+  <out>/playback/<sat>_YYYYmmdd.mp4  2160x2160 8-bit, CRF 22, 40 Mbit/s cap
+A day is finished once every profile's segment exists; on restart finished
+days are skipped, and a segment that ffprobe can't read (or with the wrong
+frame count) is redone. Join each folder afterwards with
+`python movie.py --concat <out>/playback movie.mp4`. Scratch use is ~1 day of
 frames (~1 GB at 5424 px).
 
 Failures: a frame that errors is retried once. If more than --max-errors
@@ -55,6 +60,12 @@ def frame_name(sat, date):
 
 def segment_name(sat, day):
     return f"{sat}_{pd.to_datetime(day):%Y%m%d}.mp4"
+
+
+def movie_dir(out, profile):
+    """Where segments of one encode profile go: <out>/<profile>."""
+    return f"{out.rstrip('/')}/{profile}" if out.startswith('s3://') \
+        else os.path.join(out, profile)
 
 
 def _fs(out):
@@ -219,43 +230,58 @@ def black_frame(path, size):
     return path
 
 
-def encode_day(day, grid, frame_dir, args, seg_dir):
-    """Encode one day's frames into a segment, move it to --out, delete frames."""
+def encode_day(day, grid, frame_dir, args, seg_dir, profiles):
+    """Encode one day's frames into a segment per profile, move them to
+    <out>/<profile>, then delete the frames.
+
+    Profiles run one after the other (an encode at 5424 px nearly fills a
+    Pi 5's 8 GB). Frames are deleted only after every segment is in place, so
+    a crash in between leaves them for the rerun.
+    """
     import movie
     frames = movie.frame_list(frame_dir, args.freq, grid=grid)
     if not frames:   # whole day missing: keep time uniform with black frames
         print(f'{day:%Y-%m-%d}: no frames, writing black segment')
         frames = [black_frame(os.path.join(frame_dir, 'black.jpg'), args.size)] * len(grid)
     name = segment_name(args.sat, day)
-    local = os.path.join(seg_dir, name)
-    t0 = time.time()
-    movie.encode(frames, local, args.size, args.fps, args.crf, args.codec, args.preset)
-    put(local, args.out, name)
+    for profile in profiles:
+        p = dict(movie.PROFILES[profile])
+        if p['size'] and p['size'] > args.size:
+            p['size'] = None          # never upscale
+        local = os.path.join(seg_dir, f'{profile}_{name}')
+        t0 = time.time()
+        movie.encode(frames, local, fps=args.fps, codec=args.codec,
+                     preset=args.preset, **p)
+        put(local, movie_dir(args.out, profile), name)
+        print(f'{day:%Y-%m-%d}: {profile} segment {name} encoded in '
+              f'{time.time() - t0:.0f}s', flush=True)
     shutil.rmtree(frame_dir, ignore_errors=True)
-    print(f'{day:%Y-%m-%d}: segment {name} encoded in {time.time() - t0:.0f}s',
-          flush=True)
 
 
 def run_segments(dates, args, work_root, log, redo=frozenset()):
-    have = existing_files(args.out)
+    have = {p: existing_files(movie_dir(args.out, p)) for p in args.movies}
     local_out = not args.out.startswith('s3://')
     days = [(day, pd.DatetimeIndex(g)) for day, g in
             pd.Series(dates, index=dates).groupby(dates.floor('D'))]
     todo = []
     for day, grid in days:
         name = segment_name(args.sat, day)
-        if name in have:
-            if day in redo:
-                print(f'{day:%Y-%m-%d}: redoing, some frames had failed')
-            elif not local_out:
-                continue
-            else:
-                n = segment_frames(os.path.join(args.out, name))
-                if n == len(grid):
-                    continue
-                print(f'{day:%Y-%m-%d}: {name} is unreadable or incomplete '
-                      f'({n} of {len(grid)} frames), redoing')
-        todo.append((day, grid))
+        if day in redo and any(name in have[p] for p in args.movies):
+            print(f'{day:%Y-%m-%d}: redoing, some frames had failed')
+            todo.append((day, grid, list(args.movies)))
+            continue
+        need = []
+        for p in args.movies:
+            if name not in have[p]:
+                need.append(p)
+            elif local_out:
+                n = segment_frames(os.path.join(movie_dir(args.out, p), name))
+                if n != len(grid):
+                    print(f'{day:%Y-%m-%d}: {p}/{name} is unreadable or incomplete '
+                          f'({n} of {len(grid)} frames), redoing')
+                    need.append(p)
+        if need:
+            todo.append((day, grid, need))
     print(f'{len(days)} days in period, {len(days) - len(todo)} done, '
           f'{len(todo)} to render', flush=True)
     seg_dir = os.path.join(work_root, 'segments')
@@ -263,7 +289,7 @@ def run_segments(dates, args, work_root, log, redo=frozenset()):
     # encode day N in a background thread while day N+1 renders
     with cf.ThreadPoolExecutor(max_workers=1) as enc:
         pending = None
-        for day, grid in todo:
+        for day, grid, profiles in todo:
             frame_dir = os.path.join(work_root, 'frames', f'{day:%Y%m%d}')
             os.makedirs(frame_dir, exist_ok=True)
             done = set()   # frames left by an interrupted run
@@ -295,7 +321,8 @@ def run_segments(dates, args, work_root, log, redo=frozenset()):
                       f'(redo later with --redo-errors): {", ".join(failed)}')
             if pending:
                 pending.result()   # surface encode errors
-            pending = enc.submit(encode_day, day, grid, frame_dir, args, seg_dir)
+            pending = enc.submit(encode_day, day, grid, frame_dir, args, seg_dir,
+                                 profiles)
         if pending:
             pending.result()
 
@@ -323,7 +350,11 @@ def main():
     seg = ap.add_argument_group('--segments: encode per-day movies, keep no frames')
     seg.add_argument('--segments', action='store_true')
     seg.add_argument('--fps', type=int, default=30)
-    seg.add_argument('--crf', type=int, default=18)
+    seg.add_argument('--movies', default='master,playback',
+                     type=lambda s: [p for p in s.split(',') if p],
+                     help='comma-separated encode profiles (movie.PROFILES), each '
+                          'written to <out>/<profile>/: master = --size, 10-bit, '
+                          'CRF 18; playback = 2160 px, 8-bit, CRF 22, 40 Mbit/s cap')
     seg.add_argument('--preset', default='slow')
     seg.add_argument('--codec', default='libx265')
     seg.add_argument('--max-errors', type=int, default=3,
@@ -335,11 +366,19 @@ def main():
     if args.method == 'legacy' and args.source != 'l1b':
         ap.error('--method legacy only supports --source l1b')
     if args.segments and not args.size:
-        ap.error('--segments needs --size (the movie frame size, e.g. 5424)')
+        ap.error('--segments needs --size (the render frame size, e.g. 5424)')
+    import movie
+    bad = [p for p in args.movies if p not in movie.PROFILES]
+    if bad or not args.movies:
+        ap.error(f'--movies: unknown profile {",".join(bad)!r}; '
+                 f'choose from {",".join(movie.PROFILES)}')
 
     if not args.out.startswith('s3://'):
         args.out = os.path.expanduser(args.out)
         os.makedirs(args.out, exist_ok=True)
+        if args.segments:
+            for p in args.movies:
+                os.makedirs(movie_dir(args.out, p), exist_ok=True)
     work_root = os.path.expanduser(args.work_dir or os.path.join(
         args.out if not args.out.startswith('s3://') else '/tmp', '_work'))
     os.makedirs(work_root, exist_ok=True)
