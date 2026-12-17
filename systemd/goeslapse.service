@@ -1,0 +1,37 @@
+# Runs make_year.py unattended on the Raspberry Pi and restarts it after a
+# crash, an OOM kill, a reboot, or a stop on errors (exit 75, e.g. network
+# down). Everything is resumable, so a restart carries on where it left off.
+#
+# Install (edit ExecStart's period/--out first if needed):
+#   sudo cp systemd/goeslapse.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now goeslapse
+# Watch:  journalctl -u goeslapse -f
+# Stop:   sudo systemctl stop goeslapse     (disable to keep it off after reboot)
+#
+# The USB drive is mounted by the desktop's automount after autologin, so the
+# service waits for that mount (ExecStartPre fails and retries until it exists)
+# rather than writing to an empty mount point on the SD card.
+
+[Unit]
+Description=GOES-18 time-lapse renderer (make_year.py --segments)
+Wants=network-online.target
+After=network-online.target
+# never give up restarting
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=jetolan
+WorkingDirectory=/home/jetolan/src/goeslapse
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/usr/bin/mountpoint -q /media/jetolan/MEDIA
+ExecStart=/home/jetolan/.venvs/goes/bin/python -W ignore::UserWarning make_year.py \
+    --source mcmip --size 5424 --segments --workers 2 --preset fast \
+    --out /media/jetolan/MEDIA/goes/year2km
+Restart=on-failure
+RestartSec=10min
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

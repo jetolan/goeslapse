@@ -6,9 +6,16 @@ stopped and restarted (e.g. on a spot instance). Results are appended to
 
 --segments keeps no frames: each UTC day is rendered into a scratch folder,
 encoded into one movie segment (<out>/<sat>_YYYYmmdd.mp4), and the frames are
-deleted. Finished days are skipped on restart. Join the segments afterwards
+deleted. Finished days are skipped on restart (a segment that ffprobe can't read, or
+with the wrong frame count, is redone). Join the segments afterwards
 with `python movie.py --concat <out> movie.mp4`. Scratch use is ~1 day of
 frames (~1 GB at 5424 px).
+
+Failures: a frame that errors is retried once. If more than --max-errors
+frames of a day still fail (e.g. the network is down), the run stops with exit
+code 75 instead of sealing the day with gaps; frames rendered so far are kept,
+so rerunning (or systemd, see systemd/goeslapse.service) carries on. Days that
+were sealed with a few failed frames can be redone later with --redo-errors.
 
 Default period is the 2025 -> 2026 spring equinox solar year for GOES-18:
 2025-03-20 09:01 UTC -> 2026-03-20 14:46 UTC at a 10-minute cadence.
@@ -26,6 +33,8 @@ import concurrent.futures as cf
 import csv
 import os
 import shutil
+import subprocess
+import sys
 import time
 
 import pandas as pd
@@ -33,6 +42,11 @@ import pandas as pd
 METHODS = ('legacy', 'true_color', 'true_color_with_night_ir_nobg',
            'true_color_soft', 'true_color_soft_wide')
 SOURCES = ('l1b', 'mcmip')
+TEMPFAIL = 75   # exit code: stopped on errors, try again later
+
+
+class TooManyErrors(RuntimeError):
+    """The run should stop and be retried later rather than seal a day with gaps."""
 
 
 def frame_name(sat, date):
@@ -66,7 +80,70 @@ def put(local, out, name):
         fs.put(local, f"{out.rstrip('/')}/{name}")
         os.remove(local)
     else:
-        shutil.move(local, os.path.join(out, name))
+        # Flush to disk before the file takes its final name: exFAT has no
+        # journal, and after a power cut a renamed-but-unflushed file would
+        # come back empty yet count as done.
+        dest = os.path.join(out, name)
+        tmp = dest + '.part'
+        shutil.move(local, tmp)   # a copy if the work dir is on another filesystem
+        _fsync(tmp)
+        os.replace(tmp, dest)
+        try:
+            _fsync(out)
+        except OSError:          # not every filesystem syncs directories
+            pass
+
+
+def _fsync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def valid_jpeg(path):
+    """Cheap check that a frame was written completely (SOI ... EOI markers)."""
+    try:
+        if os.path.getsize(path) < 1024:
+            return False
+        with open(path, 'rb') as f:
+            head = f.read(2)
+            f.seek(-2, os.SEEK_END)
+            return head == b'\xff\xd8' and f.read(2) == b'\xff\xd9'
+    except OSError:
+        return False
+
+
+def segment_frames(path):
+    """Frame count of a segment movie, or None if ffprobe can't read it."""
+    r = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                        '-show_entries', 'stream=nb_frames', '-of', 'csv=p=0', path],
+                       capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip())
+    except ValueError:
+        return None
+
+
+def failed_days(manifest):
+    """Days with a frame whose latest manifest status is an error."""
+    if not os.path.exists(manifest):
+        return set()
+    last = {}
+    with open(manifest, newline='') as fh:
+        for row in csv.DictReader(fh):
+            last[row['time']] = row['status']
+    return {pd.to_datetime(t).floor('D') for t, s in last.items() if s.startswith('error')}
+
+
+def check_connection(sat):
+    """Stop early (to retry later) if the NOAA bucket can't be reached."""
+    import get_nc
+    try:
+        get_nc.s3_client().list_objects_v2(Bucket=f'noaa-{sat}', MaxKeys=1)
+    except Exception as e:
+        raise TooManyErrors(f'cannot reach s3://noaa-{sat}: {e}') from e
 
 
 def render_one(date, sat, method, resolution, size, out, work_root, source='l1b'):
@@ -137,12 +214,26 @@ def encode_day(day, grid, frame_dir, args, seg_dir):
           flush=True)
 
 
-def run_segments(ex, dates, args, work_root, log):
+def run_segments(ex, dates, args, work_root, log, redo=frozenset()):
     have = existing_files(args.out)
-    days = [(day, grid) for day, grid in
+    local_out = not args.out.startswith('s3://')
+    days = [(day, pd.DatetimeIndex(g)) for day, g in
             pd.Series(dates, index=dates).groupby(dates.floor('D'))]
-    todo = [(day, pd.DatetimeIndex(g)) for day, g in days
-            if segment_name(args.sat, day) not in have]
+    todo = []
+    for day, grid in days:
+        name = segment_name(args.sat, day)
+        if name in have:
+            if day in redo:
+                print(f'{day:%Y-%m-%d}: redoing, some frames had failed')
+            elif not local_out:
+                continue
+            else:
+                n = segment_frames(os.path.join(args.out, name))
+                if n == len(grid):
+                    continue
+                print(f'{day:%Y-%m-%d}: {name} is unreadable or incomplete '
+                      f'({n} of {len(grid)} frames), redoing')
+        todo.append((day, grid))
     print(f'{len(days)} days in period, {len(days) - len(todo)} done, '
           f'{len(todo)} to render', flush=True)
     seg_dir = os.path.join(work_root, 'segments')
@@ -153,13 +244,33 @@ def run_segments(ex, dates, args, work_root, log):
         for day, grid in todo:
             frame_dir = os.path.join(work_root, 'frames', f'{day:%Y%m%d}')
             os.makedirs(frame_dir, exist_ok=True)
-            done = existing_files(frame_dir)   # frames left by an interrupted run
+            done = set()   # frames left by an interrupted run
+            for n in existing_files(frame_dir):
+                if valid_jpeg(os.path.join(frame_dir, n)):
+                    done.add(n)
+                elif n.endswith('.jpg'):
+                    print(f'{day:%Y-%m-%d}: discarding damaged frame {n}')
+                    os.remove(os.path.join(frame_dir, n))
             need = [d for d in grid if frame_name(args.sat, d) not in done]
+            if need:
+                check_connection(args.sat)
             rows = render_dates(ex, need, args, frame_dir, work_root, log)
             retry = [pd.to_datetime(r[0]) for r in rows if r[1].startswith('error')]
             if retry:   # transient failures: one more try before the day is sealed
                 print(f'{day:%Y-%m-%d}: retrying {len(retry)} failed frames')
-                render_dates(ex, retry, args, frame_dir, work_root, log)
+                rows += render_dates(ex, retry, args, frame_dir, work_root, log)
+            status = {r[0]: r[1] for r in rows}   # the retry's result wins
+            failed = sorted(t for t, s in status.items() if s.startswith('error'))
+            if len(failed) > args.max_errors:
+                if pending:
+                    pending.result()
+                raise TooManyErrors(
+                    f'{day:%Y-%m-%d}: {len(failed)} frames failed (more than '
+                    f'--max-errors {args.max_errors}), not sealing the day; '
+                    f'frames rendered so far are kept, rerun to carry on')
+            if failed:
+                print(f'{day:%Y-%m-%d}: sealing with {len(failed)} failed frames '
+                      f'(redo later with --redo-errors): {", ".join(failed)}')
             if pending:
                 pending.result()   # surface encode errors
             pending = enc.submit(encode_day, day, grid, frame_dir, args, seg_dir)
@@ -193,6 +304,11 @@ def main():
     seg.add_argument('--crf', type=int, default=18)
     seg.add_argument('--preset', default='slow')
     seg.add_argument('--codec', default='libx265')
+    seg.add_argument('--max-errors', type=int, default=3,
+                     help='failed frames allowed per day before the run stops '
+                          f'(exit {TEMPFAIL}) instead of sealing the day')
+    seg.add_argument('--redo-errors', action='store_true',
+                     help='re-render days that were sealed with failed frames')
     args = ap.parse_args()
     if args.method == 'legacy' and args.source != 'l1b':
         ap.error('--method legacy only supports --source l1b')
@@ -210,6 +326,7 @@ def main():
     manifest = os.path.join(args.out if not args.out.startswith('s3://')
                             else work_root, 'manifest.csv')
     new = not os.path.exists(manifest)
+    redo = failed_days(manifest) if args.segments and args.redo_errors else set()
     # l1b at 0.5 km: a fresh process per frame so memory is fully returned.
     # mcmip (~2 GB): reuse workers to skip re-importing satpy every frame,
     # recycling every 50 frames in case memory creeps over a long run.
@@ -226,7 +343,12 @@ def main():
             fh.flush()
 
         if args.segments:
-            run_segments(ex, dates, args, work_root, log)
+            try:
+                run_segments(ex, dates, args, work_root, log, redo)
+            except TooManyErrors as e:
+                print(f'Stopping: {e}', flush=True)
+                fh.flush()
+                sys.exit(TEMPFAIL)
         else:
             have = existing_files(args.out)
             todo = [d for d in dates if frame_name(args.sat, d) not in have]

@@ -141,7 +141,8 @@ render, ~8 s encode, with fetch and render overlapping across workers.
 ## Planned test: Raspberry Pi 5
 
 Goal: decide whether a Pi 5 can run the full 2 km year unattended (~10 W for
-about a month instead of tying up a laptop). Not yet run.
+about a month instead of tying up a laptop). First run 2026-12-16; see
+**Pi 5 result** below.
 
 **Hardware:** Pi 5 with 8 GB (4 GB allows only `--workers 1`), active cooler
 (it will run at full load for weeks), USB 3 or NVMe SSD for the output (25–120
@@ -178,6 +179,38 @@ encoder, so expect ~15–25 s/frame. Full year roughly 25–40 days.
 dominates, try `--preset medium` and compare the segment's size and look
 against the laptop's.
 
+**Pi 5 result** (2026-12-16; Pi 5 8 GB, active cooler, USB 3 drive, Wi-Fi;
+`--preset fast`, otherwise the command above): 888 s total for 18 frames
+(~49 s/frame); ~72 s per frame per worker with 2 workers, of which ~15 s
+reading the HDF5 index; segment encode 205 s (~11 s/frame at `fast`); output
+33.5 MB at CRF 18. Peak memory 7.3 of 7.9 GB (during the encode), so keep
+`--workers 2`. Max 75 °C, no throttling. Full year ≈ 30 days.
+
+Setup on the Pi used a venv (`pip install satpy pyresample pyspectral dask
+h5netcdf s3fs psutil` plus the other packages above) instead of conda. Download
+pyspectral's Rayleigh tables once before the first run, or parallel workers race
+to fetch them and the first frames fail:
+
+```sh
+python -c "from pyspectral.utils import download_luts; download_luts(aerosol_types=['rayleigh_only'])"
+```
+
+## Running unattended
+
+`--segments` runs are built to survive a crash, power cut or reboot: rerun the
+same command and it carries on. Finished frames and segments are flushed to
+disk before they take their final name; on restart, damaged frames and
+segments that ffprobe can't read (or that have the wrong frame count) are
+redone. If more than `--max-errors` (default 3) frames of a day still fail
+after a retry, e.g. because the network is down, the run stops with exit code
+75 and keeps what it has, so a day is never sealed with a long gap. Days sealed
+with a few failed frames are listed in `manifest.csv`; redo them with
+`--redo-errors`.
+
+`systemd/goeslapse.service` runs the full year as a service on the Pi that
+restarts 10 minutes after any failure or reboot, waiting for the USB drive to
+be mounted; install steps are in the file.
+
 ## Files
 
 | File | Purpose |
@@ -189,4 +222,5 @@ against the laptop's.
 | `compare_frames.py` | Side-by-side method comparison |
 | `make_year.py` | Resumable batch renderer (local dir or S3); `--segments` encodes per-day movies |
 | `movie.py` | ffmpeg encoder; `--concat` joins segments without re-encoding |
+| `systemd/goeslapse.service` | Runs `make_year.py` unattended on the Pi, restarting after failures |
 | `goes17_lut.json`, `GOES17_color_template.png` | Color LUT and the reference image it was fitted to (legacy method) |
